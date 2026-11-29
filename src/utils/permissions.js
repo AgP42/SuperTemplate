@@ -36,9 +36,9 @@ async function ensure(permission, desc) {
 /**
  * Ensure FILE:READ + FILE:WRITE before touching the note or the config files.
  * Call early in boot() (before loadConfig's RNFS read) and again as a guard in
- * the action pipeline. Caches success. On the OLD firmware the permission APIs
- * are absent (the native side throws); we then assume granted so a 0.1.65-built
- * plugin still runs pre-upgrade.
+ * the action pipeline. Caches success. A failing permission call is treated
+ * as NOT granted (this build only runs on Chauvet, which has the API): the
+ * next trigger asks again.
  * @returns {Promise<boolean>} whether reading AND writing are allowed.
  */
 export async function ensureFilePermissions() {
@@ -57,9 +57,7 @@ export async function ensureFilePermissions() {
     granted = read && write;
     return granted;
   } catch (e) {
-    // Legacy host with no permission system: don't block the plugin.
-    log(`ensureFilePermissions: no permission host (${e.message}) — assuming granted.`);
-    granted = true;
-    return true;
+    log(`ensureFilePermissions failed (${e.message}) — treated as not granted.`);
+    return false;
   }
 }

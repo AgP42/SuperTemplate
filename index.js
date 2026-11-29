@@ -5,16 +5,15 @@
  * @format
  */
 
-import {AppRegistry, Dimensions, Image, NativeModules, PixelRatio} from 'react-native';
+import {AppRegistry, Dimensions, Image, PixelRatio} from 'react-native';
 import {screenPx} from './src/utils/screen';
 import {PluginManager} from 'sn-plugin-lib';
 import App from './App';
 import {name as appName} from './app.json';
 import {runHeaderActions} from './src/runHeaderActions';
-import {loadConfig, getCachedConfig} from './src/config';
+import {loadConfig} from './src/config';
 import {TRIGGER_SCREEN_ZONE} from './src/zones';
 import {createDoubleTapDetector} from './src/utils/doubleTap';
-import {bubbleHide} from './src/bubble';
 import {ensureFilePermissions} from './src/utils/permissions';
 import {log, flushLog, markT0} from './src/utils/logger';
 
@@ -101,15 +100,13 @@ const onMotionMsg = msg => {
     if (dt > 400 || moved > 40) {
       return; // drag/long-press, not a tap
     }
-    // Calibration probe (debug only): log taps near the trigger corner.
-    if (getCachedConfig().logging) {
-      const {width, height} = screenPx();
-      if (y < height / 4 && x < width * 0.3) {
-        log(
-          `tap probe: x=${Math.round(x)} y=${Math.round(y)} inZone=${isInsideTriggerZone(x, y)}`,
-        );
-        flushLog('TAP');
-      }
+    // Tap probe near the trigger corner — console (logcat) only: no log-file
+    // write per tap.
+    const {width, height} = screenPx();
+    if (y < height / 4 && x < width * 0.3) {
+      console.log(
+        `[SuperTemplate] tap probe: x=${Math.round(x)} y=${Math.round(y)} inZone=${isInsideTriggerZone(x, y)}`,
+      );
     }
     if (detector(x, y, Date.now())) {
       triggerPipeline('double-tap');
@@ -151,30 +148,10 @@ const boot = async () => {
       log(`config preload failed: ${e.message}`);
     }
 
-    // PluginHost never deletes old plugin versions (install artifacts stack
-    // forever in the plugin dir). Clean everything but the running version.
-    // Ref: user's report — reddit.com/r/Supernote_dev/comments/1uo2y0g/
-    try {
-      const dir = await PluginManager.getPluginDirPath();
-      if (dir && NativeModules.PluginJanitor) {
-        const r = await NativeModules.PluginJanitor.cleanupOldVersions(dir);
-        log(
-          `janitor: freed ${(r.freed / 1048576).toFixed(1)} MB, kept app_${
-            r.kept
-          } (${dir})`,
-        );
-      } else {
-        log(
-          `janitor skipped: dir=${dir} module=${!!NativeModules.PluginJanitor}`,
-        );
-      }
-    } catch (e) {
-      log(`janitor failed: ${e.message}`);
-    }
-
-    try {
-      bubbleHide();
-    } catch (_) {}
+    // (Old-version cleanup is done by the Chauvet PluginHost itself. The
+    // native PluginJanitor and FloatingBubble modules stay in the APK,
+    // unused — removing native code risks a plugin whose JS never runs, see
+    // docs/CHAUVET-MIGRATION.md.)
 
     let iconUri;
     try {

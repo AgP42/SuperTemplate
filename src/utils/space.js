@@ -1,13 +1,16 @@
 /**
- * Display ↔ note coordinate spaces (Chauvet firmware).
+ * Display ↔ note coordinate spaces, and rect geometry (Chauvet firmware).
  *
  * A note is either A5X/A6X/Nomad (1404x1872) or Manta (1920x2560). A note of
  * the other format is scaled to fill the screen by ONE uniform factor.
- * Field-proven on a Manta (2026-11-29, A5X note; the device reports itself as Nomad):
- * - element READS (getElements/getElement stroke bboxes) → DISPLAY space;
+ * Field-proven on a Manta (2026-11-25/29, A5X notes; the device reports
+ * itself as "Nomad"):
+ * - element READS (getElements/getElement: stroke bboxes, text-box rects)
+ *   → DISPLAY space;
  * - lassoElements rect → NOTE space;
  * - insertText rect AND fontSize → NOTE space (a display rect landed 1.367x
  *   too far right, in a 1.367x larger font).
+ * Unproven: the X/Y of getTitles — checked in both spaces.
  * ctx.toNote = {x, y} = note px per display px (1 on a native page).
  */
 
@@ -40,17 +43,21 @@ export function toInsertFont(size, ctx) {
   return Math.max(1, Math.round(size * s.y));
 }
 
+/** True when two rects overlap (touching edges count as overlap). */
+export function overlaps(a, b) {
+  return !(
+    b.left > a.right ||
+    b.right < a.left ||
+    b.top > a.bottom ||
+    b.bottom < a.top
+  );
+}
+
 /**
- * A display-space rect plus its note-space twin (deduplicated on a native
- * page) — for overlap tests against element rects whose read space is not
- * proven (text boxes on a scaled note).
+ * True when rect `r` (read back from the firmware, space not always proven)
+ * overlaps the DISPLAY-space zone `zone` in display space or in note space.
+ * On a native page both spaces are the same.
  */
-export function bothSpaces(r, ctx) {
-  const n = toNoteRect(r, ctx);
-  const same =
-    n.left === r.left &&
-    n.top === r.top &&
-    n.right === r.right &&
-    n.bottom === r.bottom;
-  return same ? [r] : [r, n];
+export function overlapsEither(r, zone, ctx) {
+  return overlaps(r, zone) || overlaps(r, toNoteRect(zone, ctx));
 }

@@ -3,8 +3,6 @@ import {ZONES} from './zones';
 
 const CONFIG_DIR = `${RNFS.ExternalStorageDirectoryPath}/MyStyle/Plugins/SuperTemplate`;
 const CONFIG_FILE = `${CONFIG_DIR}/SuperTemplate_Config.json`;
-// Pre-0.5 location — read once and migrated on first load.
-const LEGACY_CONFIG_FILE = `${RNFS.ExternalStorageDirectoryPath}/MyStyle/Plugins/SuperTemplate_Config.json`;
 
 export const DATE_FORMATS = [
   {key: 'fr', label: '05/07/2026 14:32'},
@@ -77,7 +75,7 @@ export const HEADING_STYLES = [
 /**
  * Zone coordinates are ratios of the page size (0..1), so they are valid on
  * any device resolution. Users can adjust them for their own template by
- * editing MyStyle/Plugins/SuperTemplate_Config.json directly — add entries
+ * editing MyStyle/Plugins/SuperTemplate/SuperTemplate_Config.json directly — add entries
  * to `templates` and select one via `activeTemplate` (or the config screen).
  */
 export const DEFAULT_CONFIG = {
@@ -128,12 +126,8 @@ export async function loadConfig() {
     return cached;
   }
   try {
-    let file = CONFIG_FILE;
-    if (!(await RNFS.exists(file)) && (await RNFS.exists(LEGACY_CONFIG_FILE))) {
-      file = LEGACY_CONFIG_FILE;
-    }
-    if (await RNFS.exists(file)) {
-      const raw = await RNFS.readFile(file, 'utf8');
+    if (await RNFS.exists(CONFIG_FILE)) {
+      const raw = await RNFS.readFile(CONFIG_FILE, 'utf8');
       cached = {...DEFAULT_CONFIG, ...JSON.parse(raw)};
       // A saved config's `templates` replaces the defaults wholesale —
       // graft in any built-in template the file predates.
@@ -142,9 +136,6 @@ export async function loadConfig() {
         if (!known.has(t.name)) {
           cached.templates = [...(cached.templates || []), t];
         }
-      }
-      if (file === LEGACY_CONFIG_FILE) {
-        await saveConfig(cached); // migrate to the new folder
       }
       return cached;
     }

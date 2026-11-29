@@ -4,7 +4,13 @@ import {classifyMarkup, styleForMarkup} from '../utils/markup';
 import {looksLikeStamp} from '../utils/datetime';
 import {toast} from '../utils/toast';
 import {log} from '../utils/logger';
-import {toInsertRect, toInsertFont, bothSpaces} from '../utils/space';
+import {
+  toInsertRect,
+  toInsertFont,
+  overlaps,
+  overlapsEither,
+} from '../utils/space';
+import {plain, recycle, recycleAll} from '../utils/elements';
 
 /**
  * Convert the page's title (handwriting or typed text) into a native
@@ -24,28 +30,22 @@ import {toInsertRect, toInsertFont, bothSpaces} from '../utils/space';
  *   exceeding the page (result:false).
  * - TEXT BOXES ignore containment and enter any overlapping selection →
  *   every text box in the selection is rescued (captured, temporarily
- *   file-deleted, re-inserted identically after the conversion).
- * - deleteLassoElements is a CUT (loads the ghost paste buffer) and does
- *   not persist — never used; file-level deleteElements + reloadFile is.
+ *   file-deleted, re-inserted at the same place after the conversion; its
+ *   read rect/font are display space, converted to the insert space).
+ * - deleteLassoElements is a CUT (fills the copy buffer) and does not
+ *   persist — never used; file-level deleteElements + reloadFile is.
  * - setLassoTitle consumes the lasso (further lasso calls fail with 904).
- * - A loaded lasso COPY buffer is pasted into the page on EVERY lasso
- *   creation (Ratta-confirmed bug); pasted strokes get absorbed by a
- *   title created afterwards. Fixed on the Chauvet firmware; the end-pass
- *   paste-guard in runHeaderActions remains as a safety net.
  *
- * @param {{path:string,pageNum:number,pageSize:object,config:object,toNote:{x:number,y:number},titleBoxPage:object}} ctx
- * @returns {Promise<{converted:boolean, ocrText:string|null, strokeNums:number[], deleteHandwriting:boolean}>}
+ * @param {{path:string,pageNum:number,displaySize:object,noteSize:object,config:object,toNote:{x:number,y:number},titleBox:object,pageScan:object[]}} ctx
+ * @returns {Promise<{converted:boolean, ocrText:string|null, strokeNums:number[]}>}
  */
 export async function runHeadingAction(ctx) {
   const out = {
     converted: false,
     ocrText: null,
     strokeNums: [],
-    deleteHandwriting: false,
     lassoConsumed: false,
     markupStyle: 0,
-    selfDeleted: 0,
-    intendedNums: [],
   };
 
   // ── 0. Idempotence: a heading already overlapping the title box means
@@ -57,12 +57,7 @@ export async function runHeadingAction(ctx) {
     const tRes = await PluginFileAPI.getTitles(ctx.path, [ctx.pageNum]);
     const titles = (tRes && Array.isArray(tRes.result) && tRes.result) || [];
     for (const t of titles) {
-      let m = t;
-      try {
-        m = JSON.parse(JSON.stringify(t));
-      } catch (_) {}
-      // Telemetry: the exact shape of existing titles (esp. TEXT titles)
-      // teaches us how to file-insert them — see insertTitleFileLevel.
+      const m = plain(t) || t;
       log(`title on page: ${JSON.stringify(m).slice(0, 300)}`);
       // Title.page is 0-based while getCurrentPageNum is 1-based on this
       // firmware (field dump: title.page 13 on ctx.pageNum 14) — accept
@@ -80,7 +75,7 @@ export async function runHeadingAction(ctx) {
           right: m.X + (m.width || 0),
           bottom: m.Y + (m.height || 0),
         };
-        if (bothSpaces(ctx.titleBoxPage, ctx).some(z => rectsOverlap(r, z))) {
+        if (overlapsEither(r, ctx.titleBox, ctx)) {
           log(
             `HEADING: existing title at ${JSON.stringify(r)} (style ${m.style}) — skipping (idempotent).`,
           );
@@ -137,31 +132,10 @@ export async function runHeadingAction(ctx) {
     if (out.strokeNums.length === 0) {
       // No ink in the box — but a typed title (e.g. left by a previous OCR
       // run) must still become a heading (user's spec 2026-07-14).
-      return await headTypedTitle(ctx, out, selection);
+      return await headTypedTitle(ctx, out, selection, lassoRect);
     }
-
-    // The END CONTRACT (verified in runHeaderActions after conversion):
-    // the created heading must contain exactly these strokes. The scan's
-    // members are the intent when trustworthy; the lasso selection is the
-    // fallback (bbox-less strokes make the scan incomplete).
-    out.intendedNums =
-      Array.isArray(cluster.memberNums) &&
-      cluster.memberNums.length > 0 &&
-      cluster.unboxed === 0
-        ? cluster.memberNums.slice()
-        : out.strokeNums.slice();
 
     // ── 3. Rescue EVERY text box out of the selection ────────────────────
-    // Rescue re-inserts each box from its READ rect and font; on a scaled
-    // note the read space of text boxes is unproven, so a re-insert could
-    // move/resize the user's text. Refuse instead of guessing.
-    if (selection.boxes.length > 0 && ctx.foreign) {
-      log(
-        `HEADING: ${selection.boxes.length} text box(es) in the title selection on a scaled note — rescue unsupported, nothing converted.`,
-      );
-      toast('SuperTemplate: a text box touches the title — no heading applied on this note format.');
-      return out;
-    }
     if (selection.boxes.length > 0) {
       log(
         `HEADING: rescuing ${selection.boxes.length} text box(es) out of the selection (nums ${JSON.stringify(selection.boxes.map(b => b.num))}).`,
@@ -187,13 +161,7 @@ export async function runHeadingAction(ctx) {
         return out;
       }
       await hideLassoUi();
-      for (const stale of selection.elements) {
-        try {
-          if (stale && typeof stale.recycle === 'function') {
-            stale.recycle();
-          }
-        } catch (_) {}
-      }
+      recycleAll(selection.elements);
       selection = await readSelection(out); // fresh nums (page renumbered)
       if (selection.boxes.length > 0) {
         log('HEADING: text boxes still present after rescue — aborting.');
@@ -222,7 +190,7 @@ export async function runHeadingAction(ctx) {
     try {
       const ocrRes = await PluginCommAPI.recognizeElements(
         ocrInput,
-        ctx.pageSize,
+        ctx.displaySize,
       );
       log(`OCR probe recognizeElements → ${JSON.stringify(ocrRes)}`);
       if (ocrRes && ocrRes.success && typeof ocrRes.result === 'string') {
@@ -231,13 +199,7 @@ export async function runHeadingAction(ctx) {
     } catch (e) {
       log(`OCR probe failed (non-fatal): ${e.message}`);
     } finally {
-      for (const el of selection.elements) {
-        try {
-          if (el && typeof el.recycle === 'function') {
-            el.recycle();
-          }
-        } catch (_) {}
-      }
+      recycleAll(selection.elements);
     }
 
     // ── 5. Optional OCR replacement (guarded) ────────────────────────────
@@ -267,7 +229,7 @@ export async function runHeadingAction(ctx) {
       // top-left caption (field screenshot 2026-07-14). Estimated glyph
       // width ≈ 0.55 em (same heuristic as the datetime stamp), vertically
       // centered in the printed box.
-      const boxRect = ctx.titleBoxPage;
+      const boxRect = ctx.titleBox;
       const boxW = boxRect.right - boxRect.left;
       const boxHh = boxRect.bottom - boxRect.top;
       let fontSize = ctx.config.headingFontSize || 90;
@@ -282,7 +244,7 @@ export async function runHeadingAction(ctx) {
       // height deep, same band the stroke selection uses), never further.
       const maxH = Math.min(
         2 * boxHh,
-        ctx.pageSize.height - boxRect.top,
+        ctx.displaySize.height - boxRect.top,
       );
       if (Math.round(fontSize * 1.4) * lines.length > maxH) {
         fontSize = Math.max(
@@ -332,13 +294,9 @@ export async function runHeadingAction(ctx) {
         if (delRes && delRes.success) {
           const rl = await PluginCommAPI.reloadFile();
           log(`OCR: reloadFile → ${JSON.stringify(rl)}`);
-          out.deleteHandwriting = true;
-          // The paste-guard's stroke-delta cap must know how many strokes
-          // WE removed mid-pipeline, or firmware ghosts sneak under it (22
-          // ghosts vs delta 15 = 22-7, field case 2026-07-14 18:09).
-          out.selfDeleted = out.strokeNums.length;
-          out.strokeNums = []; // already gone — nothing left for the end pass
-          out.intendedNums = []; // the intent is now the inserted TEXT BOX
+          // The ink is gone; the heading's intent is now the TEXT BOX (the
+          // end-pass contract checks the text path when strokeNums is empty).
+          out.strokeNums = [];
         } else {
           log('OCR: handwriting deletion FAILED — ink and typed text both on page, converting the pair.');
         }
@@ -359,13 +317,9 @@ export async function runHeadingAction(ctx) {
     }
 
     // ── 6. Convert to a native heading ───────────────────────────────────
-    // The firmware pastes a loaded copy buffer on this very call (lasso
-    // consumption) and the new title ABSORBS the pasted strokes — they are
-    // unregistered from the title and deleted afterwards by the end-of-run
-    // guard (title repair in runHeaderActions), file-level, lasso-free.
+    // Verified afterwards by the end-pass contract (runHeaderActions).
     const style = out.markupStyle || ctx.config.headingStyle || 1;
-    const titleRes = await PluginNoteAPI.setLassoTitle({style});
-    log(`setLassoTitle({style:${style}}) → ${JSON.stringify(titleRes)}`);
+    const titleRes = await setTitleKeepingLasso(lassoRect, style, out);
     out.converted = !!(titleRes && titleRes.success);
     out.lassoConsumed = true;
   } finally {
@@ -378,9 +332,9 @@ export async function runHeadingAction(ctx) {
       }
       out.lassoConsumed = true;
     }
-    // ── 7. Re-insert rescued text boxes, identically ─────────────────────
+    // ── 7. Re-insert rescued text boxes at their place ───────────────────
     if (out.rescued && out.rescued.length > 0) {
-      await reinsertBoxes(out.rescued);
+      await reinsertBoxes(out.rescued, ctx);
     }
   }
 
@@ -396,7 +350,7 @@ export async function runHeadingAction(ctx) {
  * (typed-title path).
  */
 async function findTitleCluster(ctx) {
-  const box = ctx.titleBoxPage;
+  const box = ctx.titleBox;
   if (!box) {
     log('HEADING: no title box configured — skipping.');
     return null;
@@ -409,41 +363,21 @@ async function findTitleCluster(ctx) {
       const b = strokeBBox(m);
       if (!b) {
         unboxed++;
-      } else if (rectsOverlap(b, box)) {
+      } else if (overlaps(b, box)) {
         members.push({num: m.numInPage, b});
       } else {
         others.push({num: m.numInPage, b});
       }
     }
   };
-  try {
-    if (Array.isArray(ctx.pageScan)) {
-      // Shared per-element fallback scan (bulk getElements empty on this
-      // page — see runHeaderActions).
-      for (const m of ctx.pageScan) {
-        classify(m);
-      }
-    } else {
-      const els = await PluginFileAPI.getElements(ctx.pageNum, ctx.path);
-      const arr = (els && Array.isArray(els.result) && els.result) || [];
-      for (const el of arr) {
-        try {
-          classify(JSON.parse(JSON.stringify(el)));
-        } catch (_) {}
-        try {
-          if (el && typeof el.recycle === 'function') {
-            el.recycle();
-          }
-        } catch (_) {}
-      }
-    }
-  } catch (e) {
-    log(`HEADING page-scan failed (${e.message}) — using the box verbatim.`);
+  // The page was read once at the start of the run (runHeaderActions).
+  for (const m of ctx.pageScan || []) {
+    classify(m);
   }
 
   const boxH = box.bottom - box.top;
-  const clampW = ctx.pageSize.width;
-  const clampH = ctx.pageSize.height;
+  const clampW = ctx.displaySize.width;
+  const clampH = ctx.displaySize.height;
   // Lasso rect: it must HUG the actual title strokes (their tight envelope),
   // not the wide printed box. lassoElements selects by full containment and
   // rejects/balloons a rect that reaches the native page bound, so a box-wide
@@ -487,7 +421,7 @@ async function findTitleCluster(ctx) {
       for (let i = pool.length - 1; i >= 0; i--) {
         const o = pool[i];
         if (
-          rectsOverlap(o.b, rect) &&
+          overlaps(o.b, rect) &&
           o.b.top >= box.top &&
           o.b.bottom <= box.bottom + boxH
         ) {
@@ -511,7 +445,7 @@ async function findTitleCluster(ctx) {
       toast('SuperTemplate: the title reaches too far down — nothing converted.');
       return null;
     }
-    const colliders = pool.filter(o => rectsOverlap(o.b, rect));
+    const colliders = pool.filter(o => overlaps(o.b, rect));
     if (colliders.length > 0) {
       log(
         `HEADING: grown title rect ${JSON.stringify(rect)} collides with ${colliders.length} other stroke(s) — aborting. Colliders: ${JSON.stringify(colliders.slice(0, 3))}`,
@@ -543,23 +477,23 @@ async function readSelection(out) {
   const elements = [];
   const boxes = [];
   for (const el of arr) {
-    try {
-      const m = JSON.parse(JSON.stringify(el));
-      if (m.type === 0) {
-        if (m.numInPage != null) {
-          out.strokeNums.push(m.numInPage);
-        }
-        bboxes.push(strokeBBox(m));
-        elements.push(el);
-      } else if (m.type === 500 && m.textBox) {
-        boxes.push({num: m.numInPage, tb: m.textBox});
-        try {
-          if (el && typeof el.recycle === 'function') {
-            el.recycle();
-          }
-        } catch (_) {}
+    const m = plain(el);
+    if (!m) {
+      continue;
+    }
+    if (m.type === 0) {
+      // Stroke accessors are kept alive for recognizeElements (OCR).
+      if (m.numInPage != null) {
+        out.strokeNums.push(m.numInPage);
       }
-    } catch (_) {}
+      bboxes.push(strokeBBox(m));
+      elements.push(el);
+    } else {
+      if (m.type === 500 && m.textBox) {
+        boxes.push({num: m.numInPage, tb: m.textBox});
+      }
+      recycle(el);
+    }
   }
   log(
     `selection: ${out.strokeNums.length} stroke(s) ${JSON.stringify(out.strokeNums)}, ${boxes.length} text box(es)`,
@@ -567,15 +501,19 @@ async function readSelection(out) {
   return {bboxes, elements, boxes};
 }
 
-/** Re-insert rescued text boxes identically (content, frame, style). */
-async function reinsertBoxes(boxes) {
+/**
+ * Re-insert rescued text boxes at their place (content, frame, style). The
+ * rect and font were READ (display space) and are written back in the
+ * insert space — identity on a native page.
+ */
+async function reinsertBoxes(boxes, ctx) {
   for (const b of boxes) {
     try {
       const tb = b.tb || {};
       const res = await PluginNoteAPI.insertText({
         textContentFull: tb.textContentFull || '',
-        textRect: tb.textRect,
-        fontSize: tb.fontSize || 40,
+        textRect: tb.textRect ? toInsertRect(tb.textRect, ctx) : tb.textRect,
+        fontSize: toInsertFont(tb.fontSize || 40, ctx),
         textAlign: tb.textAlign != null ? tb.textAlign : 1,
         textBold: tb.textBold || 0,
         ...(tb.fontPath ? {fontPath: tb.fontPath} : {}),
@@ -594,16 +532,14 @@ async function reinsertBoxes(boxes) {
  * rather than risk converting it (log + toast, next trigger after the
  * user moves it works).
  */
-async function headTypedTitle(ctx, out, selection) {
-  // Text boxes may be read back in either space on a scaled note.
-  const boxes = bothSpaces(ctx.titleBoxPage, ctx);
+async function headTypedTitle(ctx, out, selection, lassoRect) {
   const isTitle = b => {
     const content = (b.tb && b.tb.textContentFull) || '';
     if (!content.trim() || looksLikeStamp(content)) {
       return false;
     }
     const tr = b.tb && b.tb.textRect;
-    return !tr || boxes.some(z => rectsOverlap(tr, z));
+    return !tr || overlapsEither(tr, ctx.titleBox, ctx);
   };
   const titles = selection.boxes.filter(isTitle);
   if (titles.length === 0) {
@@ -619,11 +555,9 @@ async function headTypedTitle(ctx, out, selection) {
     return out;
   }
   const style = ctx.config.headingStyle || 1;
-  out.titleTextNum = titles[0].num; // repoint target for the hijack repair
-  const titleRes = await PluginNoteAPI.setLassoTitle({style});
-  log(
-    `setLassoTitle(typed title "${(titles[0].tb.textContentFull || '').slice(0, 30)}", {style:${style}}) → ${JSON.stringify(titleRes)}`,
-  );
+  out.titleTextNum = titles[0].num; // contract target (text title)
+  log(`typed title "${(titles[0].tb.textContentFull || '').slice(0, 30)}"`);
+  const titleRes = await setTitleKeepingLasso(lassoRect, style, out);
   out.converted = !!(titleRes && titleRes.success);
   out.lassoConsumed = true;
   if (!out.converted) {
@@ -653,7 +587,7 @@ function lassoCandidates(fitted, ctx) {
     return [display];
   }
   const s = ctx.toNote;
-  const nb = ctx.nativeSize;
+  const nb = ctx.noteSize;
   const note = {
     mode: 'note',
     rect: {
@@ -711,13 +645,7 @@ async function selectTitle(ctx, fitted, expected, exact, out) {
       `lasso[${c.mode}]: REJECTED — ${missing}/${expected.length} title stroke(s) missed, ${extra} foreign stroke(s) caught.`,
     );
     out.lassoFailure = 'mismatch';
-    for (const el of selection.elements) {
-      try {
-        if (el && typeof el.recycle === 'function') {
-          el.recycle();
-        }
-      } catch (_) {}
-    }
+    recycleAll(selection.elements);
     try {
       await PluginCommAPI.setLassoBoxState(2);
     } catch (_) {}
@@ -734,7 +662,7 @@ async function selectTitle(ctx, fitted, expected, exact, out) {
  * are kept as given ('display' lasso mode, see lassoCandidates).
  */
 function clampRectForLasso(r, ctx) {
-  const nb = (ctx && ctx.nativeSize) || {width: Infinity, height: Infinity};
+  const nb = (ctx && ctx.noteSize) || {width: Infinity, height: Infinity};
   const clamped = {
     left: Math.max(1, Math.round(r.left)),
     top: Math.max(1, Math.round(r.top)),
@@ -747,16 +675,6 @@ function clampRectForLasso(r, ctx) {
     );
   }
   return clamped;
-}
-
-/** True when two rects overlap (touching edges count as overlap). */
-function rectsOverlap(a, b) {
-  return !(
-    b.left > a.right ||
-    b.right < a.left ||
-    b.top > a.bottom ||
-    b.bottom < a.top
-  );
 }
 
 /** Extract a stroke bounding box from a materialized element (multi-path). */
@@ -779,6 +697,47 @@ function strokeBBox(m) {
     return m.rect;
   }
   return null;
+}
+
+/**
+ * setLassoTitle, surviving a lasso closed under our feet. Any note save
+ * closes the active lasso — including one made by ANOTHER plugin mid-run
+ * (field case 2026-11-29: SmartNote AI's auto-flush during our OCR →
+ * setLassoTitle 904 "No lasso action has been performed"). On 904 the
+ * selection is redone ONCE on the same rect and must hold exactly the same
+ * strokes before converting; otherwise nothing is converted.
+ */
+async function setTitleKeepingLasso(lassoRect, style, out) {
+  let res = await PluginNoteAPI.setLassoTitle({style});
+  log(`setLassoTitle({style:${style}}) → ${JSON.stringify(res)}`);
+  const lost = res && res.success === false && res.error && res.error.code === 904;
+  if (!lost) {
+    return res;
+  }
+  log('HEADING: lasso closed before conversion (a note save, e.g. by another plugin) — re-selecting once.');
+  const before = out.strokeNums.slice();
+  const again = await PluginCommAPI.lassoElements(lassoRect);
+  log(`re-lasso after 904 → ${JSON.stringify(again)}`);
+  if (!again || again.success !== true || again.result !== true) {
+    return res;
+  }
+  await hideLassoUi();
+  const sel = await readSelection(out);
+  recycleAll(sel.elements);
+  const same =
+    out.strokeNums.length === before.length &&
+    before.every(n => out.strokeNums.includes(n));
+  if (!same) {
+    log('HEADING: re-selection differs from the original — nothing converted.');
+    out.strokeNums = before;
+    try {
+      await PluginCommAPI.setLassoBoxState(2);
+    } catch (_) {}
+    return res;
+  }
+  res = await PluginNoteAPI.setLassoTitle({style});
+  log(`setLassoTitle retry({style:${style}}) → ${JSON.stringify(res)}`);
+  return res;
 }
 
 /** Hide the lasso overlay while we work (state 3 keeps the lasso alive). */

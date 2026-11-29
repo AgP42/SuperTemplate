@@ -1,7 +1,7 @@
 import {PluginFileAPI, PluginNoteAPI} from 'sn-plugin-lib';
 import {log} from '../utils/logger';
 import {formatStamp, formatKeyword, looksLikeStamp} from '../utils/datetime';
-import {toInsertRect, toInsertFont, bothSpaces} from '../utils/space';
+import {toInsertRect, toInsertFont, overlapsEither} from '../utils/space';
 
 const TYPE_TEXT = 500;
 
@@ -38,15 +38,6 @@ function elementText(el) {
   );
 }
 
-function rectsIntersect(a, b) {
-  return !(
-    b.left > a.right ||
-    b.right < a.left ||
-    b.top > a.bottom ||
-    b.bottom < a.top
-  );
-}
-
 /**
  * Insert the current datetime as a centered text box in the datetime zone.
  *
@@ -54,49 +45,27 @@ function rectsIntersect(a, b) {
  * to re-stamp):
  *  1. any text element whose rect intersects the datetime zone → skip;
  *  2. any text element whose content looks like a datetime stamp → skip;
- *  3. legacy guard: a date keyword already registered on the page → skip.
+ *  3. a date keyword already registered on the page (keyword option) → skip.
  *
  * Sizing is done in DISPLAY space (what the user sees, identical on both
  * note formats); the insert is converted to NOTE space (insertText's space).
  *
- * @param {{path:string,pageNum:number,config:object,toNote:object}} ctx
+ * @param {{path:string,pageNum:number,config:object,toNote:object,titleBox:object,pageScan:object[]}} ctx
  * @param {{left:number,top:number,right:number,bottom:number}} rect DISPLAY rect of the datetime zone.
  * @returns {Promise<{inserted:boolean}>}
  */
 export async function runDateTimeAction(ctx, rect) {
-  // Existing texts may be read back in either space on a scaled note.
-  const zonesToCheck = bothSpaces(rect, ctx);
   const out = {inserted: false};
   const now = new Date();
 
   try {
-    let texts;
-    if (Array.isArray(ctx.pageScan)) {
-      // Shared per-element fallback scan (bulk getElements empty on this
-      // page — see runHeaderActions).
-      texts = ctx.pageScan.filter(el => el.type === TYPE_TEXT);
-    } else {
-      const elsRes = await PluginFileAPI.getElements(ctx.pageNum, ctx.path);
-      const raw =
-        (elsRes && Array.isArray(elsRes.result) && elsRes.result) || [];
-      texts = raw
-        .map(el => {
-          let m = el;
-          try {
-            m = JSON.parse(JSON.stringify(el));
-          } catch (_) {}
-          try {
-            if (el && typeof el.recycle === 'function') {
-              el.recycle();
-            }
-          } catch (_) {}
-          return m;
-        })
-        .filter(el => el.type === TYPE_TEXT);
-    }
+    // The page was read once at the start of the run (runHeaderActions).
+    // Texts inserted since then by the heading step sit in the title box,
+    // which this guard ignores anyway.
+    const texts = (ctx.pageScan || []).filter(el => el.type === TYPE_TEXT);
     for (const el of texts) {
       const r = elementRect(el);
-      if (r && zonesToCheck.some(z => rectsIntersect(r, z))) {
+      if (r && overlapsEither(r, rect, ctx)) {
         log(
           `DATETIME: existing text element in zone (${JSON.stringify(r)}) — skipping.`,
         );
@@ -107,9 +76,8 @@ export async function runDateTimeAction(ctx, rect) {
         // A HEADING whose text contains a date ("Weekly 14/07/2026") must
         // not block the stamp — the content guard only applies to texts
         // OUTSIDE the title box (drifted stamps, user-moved dates).
-        const tb = ctx.titleBoxPage;
         const inTitleBox =
-          r && tb && bothSpaces(tb, ctx).some(z => rectsIntersect(r, z));
+          r && ctx.titleBox && overlapsEither(r, ctx.titleBox, ctx);
         if (!inTitleBox) {
           log(`DATETIME: existing stamp-like text "${content}" — skipping.`);
           return out;
