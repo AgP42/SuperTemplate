@@ -20,55 +20,59 @@ import {log, flushLog, markT0} from './src/utils/logger';
 
 const BUTTON_ID = 100;
 let running = false;
+let runGen = 0;
+
+/** A run longer than this is considered hung (a host call that never
+ * resolves — field case 2026-11-29: getCurrentFilePath right after boot
+ * while other plugins were loading). The trigger is re-armed instead of
+ * silently ignoring every later double-tap. */
+const RUN_WATCHDOG_MS = 30000;
 
 const triggerPipeline = async source => {
   if (running) {
+    log(`trigger (${source}) ignored — previous run still in progress.`);
     return;
   }
   running = true;
+  // A run abandoned by the watchdog becomes stale: if its hung call answers
+  // later, it stops at its next checkpoint instead of writing to the page
+  // alongside a newer run.
+  const gen = ++runGen;
+  let timer = null;
   try {
     markT0();
     log(`trigger (${source})`);
-    await runHeaderActions();
+    await Promise.race([
+      runHeaderActions(() => gen === runGen),
+      new Promise(resolve => {
+        timer = setTimeout(() => {
+          runGen++;
+          log(`WATCHDOG: run still pending after ${RUN_WATCHDOG_MS} ms — run marked stale, trigger re-armed.`);
+          flushLog('WATCHDOG');
+          resolve();
+        }, RUN_WATCHDOG_MS);
+      }),
+    ]);
   } finally {
+    clearTimeout(timer);
     running = false;
   }
 };
 
 
-/** Page sizes of other Supernote models: their notes are displayed 1:1,
- * horizontally centered and top-anchored on this device, so their printed
- * S logo sits at a shifted position the trigger must also listen to. */
-const ALT_PAGE_SIZES = [{width: 1404, height: 1872}, {width: 1920, height: 2560}];
-
-const inRect = (x, y, r) =>
-  x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-
-/** Hit-test the S-logo trigger zone: native position (screen ratios) plus
- * the offset position of every known smaller page size. */
+/** Hit-test the S-logo trigger zone, in screen ratios. Notes of either
+ * format are scaled to fill the screen (Chauvet), so the printed logo is at
+ * the same screen ratio on every note — no per-format variant. (The old
+ * 1:1-centered variant landed inside the title box and fired on finger
+ * taps there: 74 such taps in the 2026-10/11 field log.) */
 const isInsideTriggerZone = (x, y) => {
   const {width, height} = screenPx();
-  const zones = [
-    {
-      left: TRIGGER_SCREEN_ZONE.left * width,
-      top: TRIGGER_SCREEN_ZONE.top * height,
-      right: TRIGGER_SCREEN_ZONE.right * width,
-      bottom: TRIGGER_SCREEN_ZONE.bottom * height,
-    },
-  ];
-  for (const p of ALT_PAGE_SIZES) {
-    if (p.width >= width - 2) {
-      continue; // same size or larger than this screen — no offset variant
-    }
-    const offX = Math.round((width - p.width) / 2);
-    zones.push({
-      left: TRIGGER_SCREEN_ZONE.left * p.width + offX,
-      top: TRIGGER_SCREEN_ZONE.top * p.height,
-      right: TRIGGER_SCREEN_ZONE.right * p.width + offX,
-      bottom: TRIGGER_SCREEN_ZONE.bottom * p.height,
-    });
-  }
-  return zones.some(r => inRect(x, y, r));
+  return (
+    x >= TRIGGER_SCREEN_ZONE.left * width &&
+    x <= TRIGGER_SCREEN_ZONE.right * width &&
+    y >= TRIGGER_SCREEN_ZONE.top * height &&
+    y <= TRIGGER_SCREEN_ZONE.bottom * height
+  );
 };
 
 const detector = createDoubleTapDetector({isInside: isInsideTriggerZone});

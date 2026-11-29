@@ -4,9 +4,10 @@ import {screenPx} from './utils/screen';
 import {toast} from './utils/toast';
 import {loadConfig, getActiveZones} from './config';
 import {ensureFilePermissions} from './utils/permissions';
-import {runHeadingAction} from './actions/HeadingAction';
+import {runHeadingAction, insertScale} from './actions/HeadingAction';
 import {runDateTimeAction} from './actions/DateTimeAction';
 import {log, flushLog} from './utils/logger';
+import {bothSpaces, toInsertRect} from './utils/space';
 
 /**
  * Page snapshot: element counts by type (elements recycled after reading —
@@ -37,6 +38,36 @@ async function pageSnapshot(ctx, label) {
   }
   log(`census ${label}: total=${els.length} byType=${JSON.stringify(byType)}`);
   return {byType, total: els.length};
+}
+
+/**
+ * Bound a host call: right after boot (other plugins still loading) the
+ * host may never answer. Rejects after `ms` so the run aborts with a log
+ * and a toast instead of hanging.
+ */
+function withTimeout(promise, label, ms = 5000) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} did not answer within ${ms} ms`)),
+        ms,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** The two Supernote note formats, by pixel size. */
+function formatName(size) {
+  const near = (a, b) => Math.abs(a - b) <= 2;
+  if (near(size.width, 1404) && near(size.height, 1872)) {
+    return 'A5X/A6X/Nomad';
+  }
+  if (near(size.width, 1920) && near(size.height, 2560)) {
+    return 'Manta';
+  }
+  return 'unknown';
 }
 
 /** Element numbers currently on the page (this lib: (notePath, page)). */
@@ -92,7 +123,7 @@ async function removeParasiteStrokes(ctx, numsBefore, strokesBefore, extraNums, 
           m.textBox &&
           m.textBox.textRect &&
           ctx.titleBoxPage &&
-          rectsTouch(m.textBox.textRect, ctx.titleBoxPage, ctx.displayOff)
+          rectsTouch(m.textBox.textRect, ctx.titleBoxPage, ctx)
         ) {
           newTitleTextNum = n; // the OCR-inserted heading text
         }
@@ -223,9 +254,9 @@ async function scanByNums(ctx, nums) {
   return out;
 }
 
-/** Overlap test tolerant to the display offset of foreign pages. */
-function rectsTouch(a, b, off) {
-  const o = off || {x: 0, y: 0};
+/** Overlap test against a display rect in both spaces (text read space
+ * unproven on scaled notes — see src/utils/space.js). */
+function rectsTouch(a, b, ctx) {
   const hit = (r, s) =>
     !(
       s.left > r.right ||
@@ -233,15 +264,7 @@ function rectsTouch(a, b, off) {
       s.top > r.bottom ||
       s.bottom < r.top
     );
-  return (
-    hit(a, b) ||
-    hit(a, {
-      left: b.left + o.x,
-      top: b.top + o.y,
-      right: b.right + o.x,
-      bottom: b.bottom + o.y,
-    })
-  );
+  return bothSpaces(b, ctx).some(z => hit(a, z));
 }
 
 /** Set equality over element-num arrays. */
@@ -321,7 +344,10 @@ async function verifyTitleContract(ctx, titleNum, heading, newTitleTextNum) {
     }
 
     // Contract violation → repoint to the intent.
-    const rect = heading.fittedRect;
+    // fittedRect is DISPLAY space; file-level writes speak the insert space.
+    const rect = heading.fittedRect
+      ? toInsertRect(heading.fittedRect, ctx)
+      : null;
     try {
       el.title.controlTrailNums = expected;
       if (rect) {
@@ -359,11 +385,25 @@ async function verifyTitleContract(ctx, titleNum, heading, newTitleTextNum) {
  *   3. HEADING action on the title zone (+ OCR probe)
  *   4. DATETIME action on the datetime zone
  * Every SDK response is logged to MyStyle/Plugins/SuperTemplate_Log.txt.
+ * @param {() => boolean} [isCurrent] false once the trigger watchdog gave up
+ *   on this run: a run whose hung host call finally answers must not write
+ *   to the page while a newer run does.
  */
-export async function runHeaderActions() {
+export async function runHeaderActions(isCurrent = () => true) {
+  const alive = stage => {
+    if (!isCurrent()) {
+      throw new Error(`stale run (watchdog fired) — stopped before ${stage}`);
+    }
+  };
   try {
-    const pathRes = await PluginCommAPI.getCurrentFilePath();
-    const pageRes = await PluginCommAPI.getCurrentPageNum();
+    const pathRes = await withTimeout(
+      PluginCommAPI.getCurrentFilePath(),
+      'getCurrentFilePath',
+    );
+    const pageRes = await withTimeout(
+      PluginCommAPI.getCurrentPageNum(),
+      'getCurrentPageNum',
+    );
     log(
       `context: path=${JSON.stringify(pathRes)} page=${JSON.stringify(
         pageRes,
@@ -379,6 +419,7 @@ export async function runHeaderActions() {
     }
 
     const ctx = {path: pathRes.result, pageNum: pageRes.result || 0};
+    alive('permissions');
 
     // FILE:WRITE gate (Chauvet permission model): every action below writes
     // to the note (title, datetime, keyword, paste-guard delete). Ask once;
@@ -452,18 +493,12 @@ export async function runHeaderActions() {
       );
     }
 
-    // COORDINATE BASIS (Chauvet). Every element API here — getElement bboxes,
-    // lassoElements, insertText — speaks DISPLAY coordinates (the on-screen
-    // size). getPageSize returns the note's NATIVE size, which DIFFERS on a
-    // page made for another device: an A5X 1404x1872 note shown on a 1920x2560
-    // Manta is scaled to fill, and its strokes come back in 1920x2560 space.
-    // Building the zones from the native size then hands lassoElements a rect
-    // in the wrong space — its right edge lands on the page border and the
-    // selection balloons over the whole page, swallowing the body text (field
-    // bug 2026-09-04, foreign A5X on Manta). So base every rect on the DISPLAY
-    // size. On a native page display == getPageSize, so nothing changes there.
-    // The pre-Chauvet "1:1 centered, page coords + offset" model is kept as a
-    // fallback for a legacy host with no getPageDisplaySize.
+    // COORDINATE BASIS (Chauvet). getPageSize is the note's own size;
+    // getPageDisplaySize is the screen. They differ on a note of the other
+    // format (A5X note on a Manta, or the reverse), which the host scales to
+    // fill the screen. Zones are built in DISPLAY space (where element reads
+    // land); lasso and inserts are converted — see the block below and
+    // src/utils/space.js.
     const nativeSize = ctx.pageSize; // getPageSize: the note's own size
     let disp = null;
     try {
@@ -482,84 +517,65 @@ export async function runHeaderActions() {
       log(`getPageDisplaySize failed: ${e.message}`);
     }
 
-    let off;
-    if (disp) {
-      // A note made for a LARGER device (native size exceeds the screen) is
-      // still refused — same conservative, documented scope as before.
+    if (!disp) {
+      // getPageDisplaySize unavailable or failed: only a native page is safe
+      // (display == note); a scaled note cannot be mapped.
+      const screen = screenPx();
       if (
-        nativeSize.width - disp.width > 2 ||
-        nativeSize.height - disp.height > 2
+        Math.abs(screen.width - nativeSize.width) > 2 ||
+        Math.abs(screen.height - nativeSize.height) > 2
       ) {
         log(
-          `ABORT: page ${nativeSize.width}x${nativeSize.height} larger than display ${disp.width}x${disp.height} — unsupported display mode.`,
+          `ABORT: no display size and page ${nativeSize.width}x${nativeSize.height} differs from screen ${Math.round(screen.width)}x${Math.round(screen.height)}.`,
         );
-        toast(
-          'SuperTemplate: this page was created for a larger device — not supported on this screen yet.',
-        );
+        toast('SuperTemplate: cannot map this page to the screen — nothing done.');
         return;
       }
-      // Display space is the actual coordinate space of every element API:
-      // use it as the zone basis, with no centering offset.
-      ctx.pageSize = disp;
-      off = {x: 0, y: 0};
-      log(
-        `coordinate basis: display ${disp.width}x${disp.height} (native ${nativeSize.width}x${nativeSize.height})`,
-      );
-    } else {
-      // Legacy host (no getPageDisplaySize): pre-Chauvet model — smaller pages
-      // shown 1:1, horizontally centered and top-anchored; larger unsupported.
-      const screen = screenPx();
-      const smaller =
-        screen.width - ctx.pageSize.width > 2 ||
-        screen.height - ctx.pageSize.height > 2;
-      const larger =
-        ctx.pageSize.width - screen.width > 2 ||
-        ctx.pageSize.height - screen.height > 2;
-      if (larger) {
-        log(
-          `ABORT: page ${ctx.pageSize.width}x${ctx.pageSize.height} larger than screen ${Math.round(screen.width)}x${Math.round(screen.height)} — unsupported display mode.`,
-        );
-        toast(
-          'SuperTemplate: this page was created for a larger device — not supported on this screen yet.',
-        );
-        return;
-      }
-      off = smaller
-        ? {x: Math.round((screen.width - ctx.pageSize.width) / 2), y: 0}
-        : {x: 0, y: 0};
+      disp = {width: nativeSize.width, height: nativeSize.height};
     }
-    const shift = r => ({
-      left: r.left + off.x,
-      top: r.top + off.y,
-      right: r.right + off.x,
-      bottom: r.bottom + off.y,
-    });
-    // lassoElements validates its rect against the NATIVE page size; the zones
-    // here are in display space, so HeadingAction clamps the (tight) lasso rect
-    // to these native bounds before selecting.
+    // THE TWO NOTE FORMATS. A note is either A5X/A6X (1404x1872) or
+    // Manta (1920x2560); the host scales a note of the other format to
+    // fill the screen with ONE uniform factor (1404/1920 == 1872/2560).
+    // Element READS come back in DISPLAY space; lassoElements and insertText
+    // (rect AND font size) speak NOTE space (field logs 2026-11-25/29, A5X
+    // notes on a Manta) — see src/utils/space.js. Zones are built in display
+    // space; ctx.toNote converts for the lasso and the inserts.
+    const noteFmt = formatName(nativeSize);
+    const screenFmt = formatName(disp);
+    const sx = nativeSize.width / disp.width;
+    const sy = nativeSize.height / disp.height;
+    if (Math.abs(sx - sy) > 0.01) {
+      log(
+        `ABORT: page ${nativeSize.width}x${nativeSize.height} vs display ${disp.width}x${disp.height} — non-uniform scale (${sx.toFixed(4)} / ${sy.toFixed(4)}), unknown note format.`,
+      );
+      toast('SuperTemplate: unknown note format on this screen — nothing done.');
+      return;
+    }
+    ctx.toNote = {x: sx, y: sy};
+    ctx.foreign = Math.abs(sx - 1) > 0.002;
+    ctx.pageSize = disp;
     ctx.nativeSize = nativeSize;
-    const titlePage = zoneToRect(zones.title, ctx.pageSize);
-    const datetimePage = zoneToRect(zones.datetime, ctx.pageSize);
-    // Inserts use DISPLAY coordinates (page + centering offset on foreign
-    // pages); the title selection is fitted to the ink anchored on the box
-    // (see HeadingAction).
-    const datetimeRect = shift(datetimePage);
-    ctx.displayOff = off;
-    ctx.titleBoxPage = titlePage;
+    log(
+      `note format: ${noteFmt} ${nativeSize.width}x${nativeSize.height} on ${screenFmt} screen ${disp.width}x${disp.height}${ctx.foreign ? ` — scaled note, note/display factor ${sx.toFixed(5)}` : ' — native'}`,
+    );
+
+    ctx.titleBoxPage = zoneToRect(zones.title, ctx.pageSize);
+    const datetimeDisplay = zoneToRect(zones.datetime, ctx.pageSize);
+    ctx.insertScale = insertScale(ctx);
+    alive('heading');
     const heading = await runHeadingAction(ctx);
     log(`HEADING result: ${JSON.stringify(heading)}`);
 
-    // Idempotence must also see stamps stored in un-shifted page coords
-    // (elements inserted before the offset model, or by other tools).
-    const datetime = await runDateTimeAction(ctx, datetimeRect, [
-      datetimeRect,
-      datetimePage,
-    ]);
+    // The heading may have (re)learned the firmware's lasso space.
+    ctx.insertScale = insertScale(ctx);
+    alive('datetime');
+    const datetime = await runDateTimeAction(ctx, datetimeDisplay);
     log(`DATETIME result: ${JSON.stringify(datetime)}`);
 
     try {
       await PluginNoteAPI.saveCurrentNote();
     } catch (_) {}
+    alive('cleanup');
     await removeParasiteStrokes(
       ctx,
       numsBefore,
@@ -576,6 +592,9 @@ export async function runHeaderActions() {
     );
   } catch (e) {
     log(`FATAL: ${e.message}\n${e.stack}`);
+    if (/did not answer/.test(e.message)) {
+      toast('SuperTemplate: the device is busy — double-tap again.');
+    }
   } finally {
     await flushLog('TRIGGER');
   }

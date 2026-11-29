@@ -4,6 +4,7 @@ import {classifyMarkup, styleForMarkup} from '../utils/markup';
 import {looksLikeStamp} from '../utils/datetime';
 import {toast} from '../utils/toast';
 import {log} from '../utils/logger';
+import {toInsertRect, toInsertFont, bothSpaces} from '../utils/space';
 
 /**
  * Convert the page's title (handwriting or typed text) into a native
@@ -15,13 +16,15 @@ import {log} from '../utils/logger';
  * writing. No ink in the box but a typed text box → that box is converted.
  *
  * Firmware rules this code is built on (all field-proven):
- * - lassoElements: PAGE coordinates, selects strokes by FULL containment,
- *   rejects rects exceeding the page (result:false).
+ * - Coordinate spaces (see src/utils/space.js): element reads are DISPLAY
+ *   space; lassoElements and insertText (rect + font size) are NOTE space.
+ *   They differ only on a note of the other format (A5X note on a
+ *   Manta, or the reverse).
+ * - lassoElements selects strokes by FULL containment, rejects rects
+ *   exceeding the page (result:false).
  * - TEXT BOXES ignore containment and enter any overlapping selection →
  *   every text box in the selection is rescued (captured, temporarily
  *   file-deleted, re-inserted identically after the conversion).
- * - insertText: DISPLAY coordinates (page + centering offset on foreign
- *   pages — ctx.displayOff).
  * - deleteLassoElements is a CUT (loads the ghost paste buffer) and does
  *   not persist — never used; file-level deleteElements + reloadFile is.
  * - setLassoTitle consumes the lasso (further lasso calls fail with 904).
@@ -30,7 +33,7 @@ import {log} from '../utils/logger';
  *   title created afterwards. Fixed on the Chauvet firmware; the end-pass
  *   paste-guard in runHeaderActions remains as a safety net.
  *
- * @param {{path:string,pageNum:number,pageSize:object,config:object,displayOff:{x:number,y:number},titleBoxPage:object}} ctx
+ * @param {{path:string,pageNum:number,pageSize:object,config:object,toNote:{x:number,y:number},titleBoxPage:object}} ctx
  * @returns {Promise<{converted:boolean, ocrText:string|null, strokeNums:number[], deleteHandwriting:boolean}>}
  */
 export async function runHeadingAction(ctx) {
@@ -77,7 +80,7 @@ export async function runHeadingAction(ctx) {
           right: m.X + (m.width || 0),
           bottom: m.Y + (m.height || 0),
         };
-        if (rectsOverlap(r, ctx.titleBoxPage)) {
+        if (bothSpaces(ctx.titleBoxPage, ctx).some(z => rectsOverlap(r, z))) {
           log(
             `HEADING: existing title at ${JSON.stringify(r)} (style ${m.style}) — skipping (idempotent).`,
           );
@@ -99,23 +102,38 @@ export async function runHeadingAction(ctx) {
   const fitted = cluster.rect;
   out.fittedRect = fitted; // for the end-guard title repair
 
-  // fitted is the tight envelope of the title strokes, in DISPLAY coords (the
-  // space lassoElements hit-tests against); clamp it just inside the native
-  // bounds lassoElements validates against (see clampRectForLasso).
-  const lassoRect = clampRectForLasso(fitted, ctx);
+  // fitted is the tight envelope of the title strokes, in DISPLAY coords
+  // (the space element reads speak). On a scaled note (the other format)
+  // the lasso rect must be converted to NOTE space — and the selection is
+  // VERIFIED against the title strokes the scan found (see selectTitle).
+  // Always verify against the strokes found on the box (bbox-less strokes
+  // can't be listed, but must not disable the check for the others).
+  const expected = Array.isArray(cluster.memberNums) ? cluster.memberNums : [];
 
   // ── 2. Select it (fitted rect ⇒ containment holds by construction) ────
-  let lassoRes = await PluginCommAPI.lassoElements(lassoRect);
-  log(`lassoElements(native ${JSON.stringify(lassoRect)} ⇐ display ${JSON.stringify(fitted)}) → ${JSON.stringify(lassoRes)}`);
-  if (!lassoRes || lassoRes.success !== true || lassoRes.result !== true) {
-    log('HEADING: nothing selectable in the title box — skipping.');
-    toast('SuperTemplate: title box is empty.');
+  const picked = await selectTitle(
+    ctx,
+    fitted,
+    expected,
+    cluster.unboxed === 0,
+    out,
+  );
+  if (!picked) {
+    if (out.lassoFailure === 'mismatch') {
+      log('HEADING: no lasso caught exactly the title — nothing converted.');
+      toast('SuperTemplate: could not select the title exactly — no heading applied.');
+    } else {
+      log('HEADING: nothing selectable in the title box — skipping.');
+      toast('SuperTemplate: title box is empty.');
+    }
     return out;
   }
-  await hideLassoUi();
+  const lassoRect = picked.rect;
+  ctx.insertScale = insertScale(ctx); // follow the space the lasso just proved
+  let lassoRes;
 
   try {
-    let selection = await readSelection(out);
+    let selection = picked.selection;
     if (out.strokeNums.length === 0) {
       // No ink in the box — but a typed title (e.g. left by a previous OCR
       // run) must still become a heading (user's spec 2026-07-14).
@@ -134,6 +152,16 @@ export async function runHeadingAction(ctx) {
         : out.strokeNums.slice();
 
     // ── 3. Rescue EVERY text box out of the selection ────────────────────
+    // Rescue re-inserts each box from its READ rect and font; on a scaled
+    // note the read space of text boxes is unproven, so a re-insert could
+    // move/resize the user's text. Refuse instead of guessing.
+    if (selection.boxes.length > 0 && ctx.foreign) {
+      log(
+        `HEADING: ${selection.boxes.length} text box(es) in the title selection on a scaled note — rescue unsupported, nothing converted.`,
+      );
+      toast('SuperTemplate: a text box touches the title — no heading applied on this note format.');
+      return out;
+    }
     if (selection.boxes.length > 0) {
       log(
         `HEADING: rescuing ${selection.boxes.length} text box(es) out of the selection (nums ${JSON.stringify(selection.boxes.map(b => b.num))}).`,
@@ -234,7 +262,6 @@ export async function runHeadingAction(ctx) {
         await PluginCommAPI.setLassoBoxState(2);
       } catch (_) {}
       const fontPath = resolveHeadingFontPath(ctx.config.headingFont);
-      const off = ctx.displayOff || {x: 0, y: 0};
       // Size the text rect to the TEXT, not to the lasso band: a text box
       // spanning the whole band converts into a huge heading with a small
       // top-left caption (field screenshot 2026-07-14). Estimated glyph
@@ -273,19 +300,26 @@ export async function runHeadingAction(ctx) {
         textH <= boxHh
           ? boxRect.top + Math.round((boxHh - textH) / 2)
           : boxRect.top;
+      // Sized in DISPLAY space above; insertText speaks NOTE space.
+      const noteRect = toInsertRect(
+        {
+          left: boxRect.left,
+          top: textTop,
+          right: boxRect.left + estW,
+          bottom: textTop + textH,
+        },
+        ctx,
+      );
       const insRes = await PluginNoteAPI.insertText({
         textContentFull: out.ocrText,
-        textRect: {
-          left: boxRect.left + off.x,
-          top: textTop + off.y,
-          right: boxRect.left + estW + off.x,
-          bottom: textTop + textH + off.y,
-        },
-        fontSize,
+        textRect: noteRect,
+        fontSize: toInsertFont(fontSize, ctx),
         textBold: 1,
         ...(fontPath ? {fontPath} : {}),
       });
-      log(`insertText(heading "${out.ocrText}") → ${JSON.stringify(insRes)}`);
+      log(
+        `insertText(heading "${out.ocrText}", note rect ${JSON.stringify(noteRect)}) → ${JSON.stringify(insRes)}`,
+      );
       if (insRes && insRes.success) {
         const delRes = await PluginFileAPI.deleteElements(
           ctx.path,
@@ -561,24 +595,15 @@ async function reinsertBoxes(boxes) {
  * user moves it works).
  */
 async function headTypedTitle(ctx, out, selection) {
-  const off = ctx.displayOff || {x: 0, y: 0};
-  const boxShifted = {
-    left: ctx.titleBoxPage.left + off.x,
-    top: ctx.titleBoxPage.top + off.y,
-    right: ctx.titleBoxPage.right + off.x,
-    bottom: ctx.titleBoxPage.bottom + off.y,
-  };
+  // Text boxes may be read back in either space on a scaled note.
+  const boxes = bothSpaces(ctx.titleBoxPage, ctx);
   const isTitle = b => {
     const content = (b.tb && b.tb.textContentFull) || '';
     if (!content.trim() || looksLikeStamp(content)) {
       return false;
     }
     const tr = b.tb && b.tb.textRect;
-    return (
-      !tr ||
-      rectsOverlap(tr, ctx.titleBoxPage) ||
-      rectsOverlap(tr, boxShifted)
-    );
+    return !tr || boxes.some(z => rectsOverlap(tr, z));
   };
   const titles = selection.boxes.filter(isTitle);
   if (titles.length === 0) {
@@ -608,16 +633,105 @@ async function headTypedTitle(ctx, out, selection) {
 }
 
 /**
- * Clamp a lasso rect for lassoElements. Field-proven firmware behaviour on
- * Chauvet scaled (foreign) pages: lassoElements selects strokes by FULL
- * CONTAINMENT, hit-testing the rect's values directly against the strokes'
- * DISPLAY coordinates (no scaling), BUT it VALIDATES the rect against the
- * NATIVE page size — a rect exceeding it returns error 905, and a rect whose
- * edge lands exactly on the native bound makes the selection balloon over the
- * whole page. So the rect must stay in display values (the strokes' space) yet
- * be clamped one pixel inside the native bounds. The rect passed here is the
- * tight envelope of the detected title strokes, which for a normal title/date
- * already sits within the native width (bug 2026-09-04, foreign A5X on Manta).
+ * Lasso-space rule that worked last time on a scaled note ('note' or
+ * 'display'); tried first on the next trigger. Firmware changed it once
+ * already (display values in Sept 2026, note space since 3.30), so it is
+ * learned, never assumed.
+ */
+let preferredLassoMode = 'note';
+
+/**
+ * Lasso rect candidates for a DISPLAY-space rect:
+ * - 'note': scaled into the note's own pixel space (current firmware);
+ * - 'display': display values clamped inside the note bounds (Sept 2026
+ *   firmware behaviour, kept as a fallback).
+ * On a native page both are the same rect → one candidate.
+ */
+function lassoCandidates(fitted, ctx) {
+  const display = {mode: 'display', rect: clampRectForLasso(fitted, ctx)};
+  if (!ctx.foreign || !ctx.toNote) {
+    return [display];
+  }
+  const s = ctx.toNote;
+  const nb = ctx.nativeSize;
+  const note = {
+    mode: 'note',
+    rect: {
+      left: Math.max(1, Math.floor(fitted.left * s.x) - 1),
+      top: Math.max(1, Math.floor(fitted.top * s.y) - 1),
+      right: Math.min(nb.width - 1, Math.ceil(fitted.right * s.x) + 1),
+      bottom: Math.min(nb.height - 1, Math.ceil(fitted.bottom * s.y) + 1),
+    },
+  };
+  return preferredLassoMode === 'display' ? [display, note] : [note, display];
+}
+
+/**
+ * Space used by insertText on a scaled note. It follows the learned lasso
+ * mode: the firmware moved lasso and inserts to note space together (3.30
+ * coordinate unification); on earlier Chauvet firmware both were display.
+ */
+export function insertScale(ctx) {
+  return ctx.foreign && preferredLassoMode === 'display'
+    ? {x: 1, y: 1}
+    : ctx.toNote || {x: 1, y: 1};
+}
+
+/**
+ * Lasso the title and CHECK the catch. A candidate is accepted only when it
+ * holds every title stroke the scan found and — when the scan is complete
+ * (no bbox-less stroke) — nothing else: a wrong-space rect can be larger
+ * than the title and swallow body ink. No accepted candidate → null with
+ * out.lassoFailure set; never a partial heading.
+ * @returns {Promise<{rect:object, selection:object}|null>}
+ */
+async function selectTitle(ctx, fitted, expected, exact, out) {
+  const want = new Set(expected);
+  for (const c of lassoCandidates(fitted, ctx)) {
+    const res = await PluginCommAPI.lassoElements(c.rect);
+    log(
+      `lassoElements[${c.mode}](${JSON.stringify(c.rect)} ⇐ display ${JSON.stringify(fitted)}) → ${JSON.stringify(res)}`,
+    );
+    if (!res || res.success !== true || res.result !== true) {
+      continue;
+    }
+    await hideLassoUi();
+    const selection = await readSelection(out);
+    const got = new Set(out.strokeNums);
+    const missing = expected.filter(n => !got.has(n)).length;
+    const extra = exact ? out.strokeNums.filter(n => !want.has(n)).length : 0;
+    if (missing === 0 && extra === 0) {
+      if (ctx.foreign) {
+        preferredLassoMode = c.mode;
+      }
+      log(`lasso[${c.mode}]: exact — all ${expected.length} title stroke(s), nothing else.`);
+      return {rect: c.rect, selection};
+    }
+    log(
+      `lasso[${c.mode}]: REJECTED — ${missing}/${expected.length} title stroke(s) missed, ${extra} foreign stroke(s) caught.`,
+    );
+    out.lassoFailure = 'mismatch';
+    for (const el of selection.elements) {
+      try {
+        if (el && typeof el.recycle === 'function') {
+          el.recycle();
+        }
+      } catch (_) {}
+    }
+    try {
+      await PluginCommAPI.setLassoBoxState(2);
+    } catch (_) {}
+  }
+  out.strokeNums = [];
+  return null;
+}
+
+/**
+ * Clamp a lasso rect inside the note's bounds. lassoElements VALIDATES the
+ * rect against the NATIVE page size — a rect exceeding it returns error 905,
+ * and a rect whose edge lands exactly on the native bound makes the selection
+ * balloon over the whole page (bug 2026-09-04, foreign A5X on Manta). Values
+ * are kept as given ('display' lasso mode, see lassoCandidates).
  */
 function clampRectForLasso(r, ctx) {
   const nb = (ctx && ctx.nativeSize) || {width: Infinity, height: Infinity};

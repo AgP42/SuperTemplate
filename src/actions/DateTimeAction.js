@@ -1,6 +1,7 @@
 import {PluginFileAPI, PluginNoteAPI} from 'sn-plugin-lib';
 import {log} from '../utils/logger';
 import {formatStamp, formatKeyword, looksLikeStamp} from '../utils/datetime';
+import {toInsertRect, toInsertFont, bothSpaces} from '../utils/space';
 
 const TYPE_TEXT = 500;
 
@@ -55,12 +56,16 @@ function rectsIntersect(a, b) {
  *  2. any text element whose content looks like a datetime stamp → skip;
  *  3. legacy guard: a date keyword already registered on the page → skip.
  *
- * @param {{path:string,pageNum:number,config:object}} ctx
- * @param {{left:number,top:number,right:number,bottom:number}} rect Pixel rect of the datetime zone.
+ * Sizing is done in DISPLAY space (what the user sees, identical on both
+ * note formats); the insert is converted to NOTE space (insertText's space).
+ *
+ * @param {{path:string,pageNum:number,config:object,toNote:object}} ctx
+ * @param {{left:number,top:number,right:number,bottom:number}} rect DISPLAY rect of the datetime zone.
  * @returns {Promise<{inserted:boolean}>}
  */
-export async function runDateTimeAction(ctx, rect, idemRects) {
-  const zonesToCheck = idemRects && idemRects.length ? idemRects : [rect];
+export async function runDateTimeAction(ctx, rect) {
+  // Existing texts may be read back in either space on a scaled note.
+  const zonesToCheck = bothSpaces(rect, ctx);
   const out = {inserted: false};
   const now = new Date();
 
@@ -102,18 +107,9 @@ export async function runDateTimeAction(ctx, rect, idemRects) {
         // A HEADING whose text contains a date ("Weekly 14/07/2026") must
         // not block the stamp — the content guard only applies to texts
         // OUTSIDE the title box (drifted stamps, user-moved dates).
-        const off = ctx.displayOff || {x: 0, y: 0};
         const tb = ctx.titleBoxPage;
         const inTitleBox =
-          r &&
-          tb &&
-          (rectsIntersect(r, tb) ||
-            rectsIntersect(r, {
-              left: tb.left + off.x,
-              top: tb.top + off.y,
-              right: tb.right + off.x,
-              bottom: tb.bottom + off.y,
-            }));
+          r && tb && bothSpaces(tb, ctx).some(z => rectsIntersect(r, z));
         if (!inTitleBox) {
           log(`DATETIME: existing stamp-like text "${content}" — skipping.`);
           return out;
@@ -168,13 +164,17 @@ export async function runDateTimeAction(ctx, rect, idemRects) {
     fontSize = Math.floor(zoneH * 0.8);
   }
 
+  const noteRect = toInsertRect(rect, ctx);
+  const noteFont = toInsertFont(fontSize, ctx);
   const insertRes = await PluginNoteAPI.insertText({
     textContentFull: stamp,
-    textRect: rect,
-    fontSize,
+    textRect: noteRect,
+    fontSize: noteFont,
     textAlign: 1,
   });
-  log(`insertText("${stamp}") → ${JSON.stringify(insertRes)}`);
+  log(
+    `insertText("${stamp}", note rect ${JSON.stringify(noteRect)} font ${noteFont} ⇐ display ${JSON.stringify(rect)} font ${fontSize}) → ${JSON.stringify(insertRes)}`,
+  );
   out.inserted = !!(insertRes && insertRes.success);
 
   if (out.inserted && ctx.config.keyword) {
