@@ -1,6 +1,6 @@
 # SuperTemplate — User Manual
 
-*Version 2.0.11 — for Supernote devices with plugin support (tested on A5 X and
+*Version 2.0.19 — for Supernote devices with plugin support (tested on A5 X and
 Manta).*
 
 SuperTemplate automates the header of your note pages: **double-tap the S logo**
@@ -15,11 +15,11 @@ table of contents).
 There are **two releases** — a build made for one firmware version does **not**
 run on the other. Check your version under **Settings → About**:
 
-- **v2.0.11** — for Chauvet **`3.29.43`** (Manta / Nomad) / **`2.26.40`**
+- **v2.0.19** — for Chauvet **`3.29.43`** (Manta / Nomad) / **`2.26.40`**
   (A5 X / A6 X) **and later** — the firmware version that introduced the plugin
   **permission system**. This is the current build; it adds the dot-grid
-  templates and Dutch, and fixes the title zone on notes made for another
-  device.
+  templates and Dutch, and handles notes of the other format (an A5 X note on
+  a Manta, and the reverse).
 - **v1.0.0** — for the previous firmware, Chauvet **`3.29.42`** (Manta / Nomad)
   / **`2.26.39`** (A5 X / A6 X), before the permission system.
 
@@ -183,9 +183,11 @@ prefixed *SuperTemplate:* on the device.
 | *the device refused to heading the typed title* | The firmware rejected applying a heading to the typed/OCR title |
 | *this view does not accept handwriting here* | The current view can't take handwriting actions right now |
 | *this page already has its heading* | Idempotence — nothing to do |
-| *this page was created for a larger device — not supported on this screen yet* | Foreign page from a bigger model (see *Notes created on another device*) |
+| *could not select the title exactly — no heading applied* | The title could not be selected without missing a stroke or catching another one — nothing was converted |
+| *unknown note format on this screen — nothing done* | The page is neither 1404×1872 nor 1920×2560 (see *Notes created on another device*) |
+| *the device is busy — double-tap again* | The device didn't answer (e.g. right after start-up while other plugins load) |
 | *file permission denied — grant it to stamp headings and dates* | You declined the file permission (Chauvet `3.29.43` / `2.26.40`+) — re-trigger and allow |
-| *the conversion went wrong (firmware) — the page was cleaned, no heading applied. Trigger again* | Firmware paste bug (see below); the page was cleaned, double-tap again |
+| *the conversion went wrong (firmware) — no heading applied. Trigger again* | The created heading did not hold your title and could not be repaired; it was removed — double-tap again |
 
 ## Files
 
@@ -212,17 +214,19 @@ Everything lives in `MyStyle/Plugins/SuperTemplate/`:
 
 ## Notes created on another device
 
-Pages created on a smaller device (e.g. A5 X notes opened on a Manta) are
-displayed 1:1 and centered — the plugin handles this automatically:
-double-tap the logo where you see it. Pages created on a LARGER device are
-not supported yet; the plugin tells you so with a popup and does nothing.
+Supernote notes come in two formats: **1404×1872** (A5 X, A6 X, Nomad) and
+**1920×2560** (Manta). A note of the other format — an A5 X note opened on a
+Manta, or a Manta note on an A5 X — is scaled to fill the screen, and the
+plugin handles it automatically (v2.0.19+): double-tap the logo where you see
+it; the heading and the date land exactly where they do on a native note, at
+the same size.
 
 ## Firmware bugs it works around (Chauvet `3.29.42` / `2.26.39` only)
 
 Two Supernote firmware bugs affected the plugin on Chauvet `3.29.42` /
-`2.26.39`. **Both are fixed on Chauvet `3.29.43` / `2.26.40` and later**, so the
-plugin runs noticeably cleaner there; the safeguards below stay in the code as a
-dormant net.
+`2.26.39`. **Both are fixed on Chauvet `3.29.43` / `2.26.40` and later**. The
+safeguards below are in **v1.0.0** (the build for that firmware); since v2.0.19
+the 2.x build no longer carries them.
 
 ### The paste bug
 

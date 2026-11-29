@@ -94,7 +94,47 @@ toolbar. The old firmware tolerated a mismatch. Fix: make them identical.
 - **Disk growth is fixed**: the firmware auto-cleans old-version cache, so a
   native `cleanupOldVersions`/PluginJanitor module is now redundant (harmless).
 
-## 5. Gotchas learned the hard way
+## 5. Notes of the other format (A5X note on a Manta, and the reverse)
+
+There are two note formats: **1404×1872** (A5X, A6X, Nomad) and
+**1920×2560** (Manta). The host scales a note of the other format to fill the
+screen with one uniform factor (1404/1920 = 1872/2560 = 0.73125). Measured on a
+Manta, Chauvet beta `2611261001`, lib 0.1.65 (SuperTemplate v2.0.16, 2026-11-29):
+
+| API | Coordinate space |
+|---|---|
+| `getElements` / `getElement`: stroke bboxes, text-box `textRect` | **display** (screen) |
+| `lassoElements(rect)` | **note** (`getPageSize`) |
+| `insertText` `textRect` **and** `fontSize` | **note** |
+| `getTitles` `X/Y` | not measured — check both |
+
+- Detect the case with `getPageSize` (the note) vs `getPageDisplaySize` (the
+  screen) and convert every lasso/insert rect (and the font size) by
+  `note / display`. On a native note both are equal, nothing changes.
+- A display rect handed to `lassoElements` selects the wrong zone: on an A5X note
+  on a Manta it only caught the strokes beyond `x × 1.367` (a title read "Lc"
+  instead of the whole line). A display rect handed to `insertText` lands 1.367×
+  too far right, in a 1.367× larger font.
+- The September 2026 Chauvet firmware hit-tested the lasso in display values —
+  the rule **changed between firmwares**. SuperTemplate verifies the lasso
+  catch (exactly the expected strokes) and learns which space works instead of
+  assuming it (`src/utils/space.js`, `selectTitle` in `HeadingAction.js`).
+- `adb` may report a Manta as `model:Supernote_Nomad`: trust the logged screen
+  size, not the model string.
+
+## 6. Gotchas learned the hard way
+
+- **Check the packaged `reactPackages`.** On a fresh checkout `buildPlugin.sh`
+  reads the autolinking `PackageList.java` *before* Gradle generates it, so the
+  first build silently ships `PluginConfig.json` without third-party packages
+  (e.g. `com.rnfs.RNFSPackage`). The JS then crashes at boot and the plugin
+  vanishes from the toolbar. Run
+  `unzip -p build/outputs/<name>.snplg PluginConfig.json` before shipping; if a
+  package is missing, just build again. The build also needs `JAVA_HOME`; without
+  it the `.snplg` ships with no `app.npk` (~300 KB instead of ~7 MB).
+- **A host call can hang right after boot** (other plugins still loading): put a
+  timeout on the first calls of a pipeline and a watchdog on the whole run, or a
+  "run in progress" flag stays set forever and every later trigger is ignored.
 
 - **Be very careful with native changes.** Removing a native module (or a bad
   `gradlew clean`) can leave the plugin installed but with the JS bundle never

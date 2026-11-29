@@ -45,7 +45,7 @@ release that matches your firmware version:
 | Your firmware (Settings → About) | Download | Notes |
 |---|---|---|
 | **Older** Chauvet `3.29.42` for Manta / Nomad, `2.26.39` for A5 X / A6 X | **[v1.0.0](../../releases/tag/v1.0.0)** | The initial version, probably not the one you need if you have flashed recently. |
-| **Plugin beta release** Chauvet `3.29.43`+ for Manta / Nomad, `2.26.40`+ for A5 X / A6 X | **[v2.0.11](../../releases/tag/v2.0.11)** | Rebuilt for `sn-plugin-lib` 0.1.65: declares & requests the file permissions the new firmware requires. Adds the dot-grid templates and the Dutch language, fixes the title zone on notes made for another device, and fixes template install on devices running several plugins (the templates are now written straight to MyStyle, without reading the plugin's private dir). |
+| **Plugin beta release** Chauvet `3.29.43`+ for Manta / Nomad, `2.26.40`+ for A5 X / A6 X | **[v2.0.19](../../releases/tag/v2.0.19)** | Rebuilt for `sn-plugin-lib` 0.1.65: declares & requests the file permissions the new firmware requires. Adds the dot-grid templates and the Dutch language, and handles notes of the other format (an A5 X note on a Manta, and the reverse): the whole title is converted and the date lands in place, at the right size. |
 
 Installing the wrong build shows *"package not compatible"* or the plugin does nothing.
 
@@ -81,10 +81,10 @@ noticeably cleaner there:
   ([reported here](https://www.reddit.com/r/Supernote_dev/comments/1uo2y0g/))
 
 On **Chauvet `3.29.42` / `2.26.39`** both bugs are still
-present: the page
-flashes a few times while the plugin strips ghost content on the fly, and it
-cleans its own stale versions at startup. Those safety guards remain in the
-plugin as a dormant net.
+present: with **v1.0.0** the page flashes a few times while the plugin strips
+ghost content on the fly, and it cleans its own stale versions at startup. The
+2.x build (Chauvet `3.29.43` / `2.26.40` and later only) dropped those guards in
+v2.0.19.
 
 ## Building from source
 
